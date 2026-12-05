@@ -1,0 +1,6 @@
+{
+  "name": "catchup",
+  "version": "0.3.0",
+  "description": "/catchup toggles a one-line timeline of your messages and Claude's replies under each; press a line to jump to it",
+  "types": "./types/index.d.ts"
+}
