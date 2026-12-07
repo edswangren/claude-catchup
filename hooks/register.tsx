@@ -1,5 +1,5 @@
 import { atom, read, update } from 'claude-code'
-import type { EngineInterface, Register } from 'claude-code'
+import type { EngineInterface, PromptOrigin, Register } from 'claude-code'
 
 import type { Reply, Turn } from '../types'
 
@@ -83,23 +83,43 @@ export const span = (ms: number) => {
   return `${Math.floor(m / 60)}h${String(m % 60).padStart(2, '0')}m`
 }
 
+// Whether a message is the person's own, by where the engine says it came
+// from: typed, from Remote Control, an SDK host, a Slack ping, or a plugin
+// sending it as theirs. An agent's, a background task's, another session's or
+// a schedule's message is not.
+export const isPersons = (origin: PromptOrigin) =>
+  origin.kind === 'composer' ||
+  origin.kind === 'bridge' ||
+  origin.kind === 'sdk' ||
+  origin.kind === 'slack-ping' ||
+  (origin.kind === 'plugin' && origin.asUser === true)
+
+// The tags a message that isn't the person's arrives wrapped in. Only the
+// fallback: for a turn whose prompt.submit never reached the mod (another
+// plugin passed it on past this one), and for a list rebuilt after a resume,
+// where the rows don't say who sent them.
+const FRAMED = /^\s*<(agent-message|task-notification|teammate-message)\b/
+export const isFramed = (text: string) => FRAMED.test(text)
+
 // The end of a turn's header: `working…` while it runs, then its length, after
 // `✗` if it was interrupted or `!` if it ended on an error or refusal.
 export const tail = (turn: Turn, isRunning: boolean) => {
-  if (turn.tookMs === undefined) return isRunning ? 'working…' : ''
+  if (isRunning) return 'working…'
+  if (turn.tookMs === undefined) return ''
   const mark = turn.ended === 'aborted' ? '✗ ' : turn.ended === 'error' || turn.ended === 'refusal' ? '! ' : ''
   return mark + span(turn.tookMs)
 }
 
 // After a resume the list is rebuilt from the conversation: Claude's text rows,
 // grouped into turns at each message the person typed (a user row with text
-// and no tool results). Times aren't known for these.
+// and no tool results, not wrapped as an agent's or a task's). Times aren't
+// known for these.
 type Row = { role: 'user' | 'assistant'; text: string; uuid?: string; toolResults?: readonly unknown[] }
 export const rebuild = (rows: readonly Row[]): Turn[] => {
   const out: Turn[] = []
   for (const row of rows) {
     if (row.role === 'user') {
-      if (row.text.trim() !== '' && (row.toolResults?.length ?? 0) === 0) {
+      if (row.text.trim() !== '' && (row.toolResults?.length ?? 0) === 0 && !isFramed(row.text)) {
         out.push({ id: `r-${row.uuid ?? out.length}`, prompt: { uuid: row.uuid, text: row.text }, replies: [] })
       }
       continue
@@ -154,6 +174,10 @@ const scrollTo = ($: EngineInterface, uuid: string) =>
   $.clock.after(100, () => void $.ui.scroll({ in: PANE, to: { key: `r-${uuid}` }, block: 'nearest' }).catch(() => undefined))
 
 export const register: Register = on => {
+  // Whether each recent submission was the person's, by its text, as
+  // prompt.submit heard it: turn.start doesn't say who sent its message.
+  const heard = new Map<string, boolean>()
+
   on('session.start', async ($, e, next) => {
     await $.command.register({
       name: 'catchup',
@@ -192,6 +216,14 @@ export const register: Register = on => {
     return { text: 'Opened the catch-up pane.' }
   })
 
+  // Notes who sent each message, for turn.start. Changes nothing.
+  on('prompt.submit', ($, e, next) => {
+    heard.delete(e.text.trim())
+    heard.set(e.text.trim(), isPersons(e.origin))
+    for (const key of heard.keys()) if (heard.size > 20) heard.delete(key)
+    return next(e)
+  }).catch(($, e, next) => next(e))
+
   on('turn.start', async ($, e, next) => {
     if (e.agentId === undefined) {
       const at = await $.clock.now()
@@ -203,7 +235,19 @@ export const register: Register = on => {
       const cursor = row?.uuid
       const isTyped = row?.role === 'user' && row.text.trim() !== '' && (row.toolResults?.length ?? 0) === 0
       const prompt = isTyped ? { uuid: row.uuid, text: row.text } : e.text.trim() !== '' ? { text: e.text } : undefined
-      await save($, list => (list.some(turn => turn.id === e.turnId) ? list : [...list, { id: e.turnId, at, cursor, prompt, replies: [] }]))
+      // Who sent it: the engine's word where prompt.submit heard it, else its tag.
+      const said = heard.get(e.text.trim()) ?? (prompt === undefined ? undefined : heard.get(prompt.text.trim()))
+      const isTheirs = prompt === undefined || (said ?? !isFramed(prompt.text))
+      await save($, list => {
+        if (list.some(turn => turn.id === e.turnId || turn.runs?.includes(e.turnId))) return list
+        const last = list.at(-1)
+        // A message that isn't the person's opens no row of its own: what Claude
+        // says to it goes on under the person's last message.
+        if (!isTheirs && last !== undefined) {
+          return list.with(-1, { ...last, cursor: cursor ?? last.cursor, runs: [...(last.runs ?? []), e.turnId], running: e.turnId })
+        }
+        return [...list, { id: e.turnId, at, cursor, prompt: isTheirs ? prompt : undefined, replies: [] }]
+      })
     }
     return next(e)
   }).catch(($, e, next) => next(e))
@@ -231,11 +275,18 @@ export const register: Register = on => {
     const done = await next(e)
     if (e.agentId === undefined) {
       await catchUp($).catch(() => undefined)
+      const endedAt = await $.clock.now()
       await save($, list => {
-        const i = list.findIndex(turn => turn.id === e.turnId)
+        const i = list.findIndex(turn => turn.id === e.turnId || turn.running === e.turnId)
         const turn = list[i]
-        if (turn === undefined || turn.tookMs !== undefined) return list
-        return list.with(i, { ...turn, tookMs: e.durationMs, ended: e.reason })
+        if (turn === undefined) return list
+        // A folded run adds its time to the turn it joined.
+        if (turn.running === e.turnId) {
+          const { running: _, ...rest } = turn
+          return list.with(i, { ...rest, tookMs: (turn.tookMs ?? 0) + e.durationMs, ended: e.reason, endedAt })
+        }
+        if (turn.tookMs !== undefined) return list
+        return list.with(i, { ...turn, tookMs: e.durationMs, ended: e.reason, endedAt })
       })
     }
     return done
@@ -248,7 +299,8 @@ export const register: Register = on => {
     if (list.length === 0) return <Text dimColor>Nothing yet. Your messages and Claude's replies list here.</Text>
 
     const columns = Math.max(16, e.props.bodyColumns)
-    const runningId = all.at(-1)?.tookMs === undefined ? all.at(-1)?.id : undefined
+    const newest = all.at(-1)
+    const runningId = newest !== undefined && (newest.tookMs === undefined || newest.running !== undefined) ? newest.id : undefined
     const replies = list.reduce((sum, turn) => sum + turn.replies.length, 0)
     const working = list.reduce((sum, turn) => sum + (turn.tookMs ?? 0), 0)
 
@@ -282,7 +334,7 @@ export const register: Register = on => {
       if (t === 0) return [head, ...branches]
       // The rail between turns, with a long pause marked on it.
       const before = list[t - 1]!
-      const idle = turn.at === undefined || before.at === undefined ? 0 : turn.at - before.at - (before.tookMs ?? 0)
+      const idle = turn.at === undefined || before.at === undefined ? 0 : turn.at - (before.endedAt ?? before.at + (before.tookMs ?? 0))
       const rail = (
         <Box key={`g-${turn.id}`}>
           <Text color="subtle">{idle >= LONG_PAUSE ? `      ┆ ${pause(idle)}` : '      │'}</Text>

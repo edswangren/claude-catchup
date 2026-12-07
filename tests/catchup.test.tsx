@@ -119,6 +119,84 @@ test("text is caught up from the conversation when the append hook is passed by"
   await ui.unmount()
 })
 
+// A session where each message's row is the newest one when its turn starts.
+const conversation = (on: any) => {
+  let newest: unknown[] = []
+  on('session.messages', (_: unknown, e: { last?: number }) => ({ value: (e.last !== undefined ? newest : []) as any }))
+  on('prompt.submit', (_: unknown, e: { text: string }) => ({ text: e.text }))
+  return (uuid: string, text: string) => {
+    newest = [{ role: 'user', text, uuid, toolUses: [] }]
+  }
+}
+
+const AGENT_MESSAGE = '<agent-message from="a1cdb">The revised preview is ready.</agent-message>'
+
+test("an agent's message doesn't take a row: Claude's answer to it stays under your message", async ($, on) => {
+  engine(on)
+  const posted = conversation(on)
+  posted('p1', 'draft the tickets')
+  await $.prompt.submit({ text: 'draft the tickets', origin: { kind: 'composer' }, wait: false })
+  await $.turn.start({ text: 'draft the tickets', turnId: 't1' })
+  await $.session.append(reply('a1', 'Part A is done. Part B is drafting.'))
+  await $.turn.complete(complete('t1', 30_000))
+
+  // The engine says who sent it; the text carries no tag to go by.
+  posted('p2', 'Preview ready at /tmp/preview.html')
+  await $.prompt.submit({ text: 'Preview ready at /tmp/preview.html', origin: { kind: 'peer-send-message' }, wait: false })
+  await $.turn.start({ text: 'Preview ready at /tmp/preview.html', turnId: 't2' })
+  await $.session.append(reply('a2', 'The revised preview is back.'))
+  const mid = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await mid.find({ text: /working…/ })).toBeDefined()
+  await mid.unmount()
+  await $.turn.complete(complete('t2', 24_000))
+  // A repeated completion counts once.
+  await $.turn.complete(complete('t2', 24_000))
+
+  for (const surface of SURFACES) {
+    const ui = await $.ui.mount({ ...PANE, surface })
+    expect(await ui.find({ text: /Preview ready at/ })).toBeUndefined()
+    expect(await ui.find({ text: /draft the tickets/ })).toBeDefined()
+    expect(await ui.find({ text: /The revised preview is back/ })).toBeDefined()
+    expect(await ui.find({ text: /1 turn · 2 replies · 54s working/ })).toBeDefined()
+    await ui.unmount()
+  }
+})
+
+test("an agent's message is told by its tag when the engine's word on it never reached the mod", async ($, on) => {
+  engine(on)
+  const posted = conversation(on)
+  posted('p1', 'draft the tickets')
+  await $.turn.start({ text: 'draft the tickets', turnId: 't1' })
+  await $.session.append(reply('a1', 'Part A is done.'))
+  await $.turn.complete(complete('t1', 30_000))
+  posted('p2', AGENT_MESSAGE)
+  await $.turn.start({ text: AGENT_MESSAGE, turnId: 't2' })
+  await $.session.append(reply('a2', 'The revised preview is back.'))
+  await $.turn.complete(complete('t2', 24_000))
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ text: /agent-message/ })).toBeUndefined()
+  expect(await ui.find({ text: /1 turn · 2 replies/ })).toBeDefined()
+  await ui.unmount()
+})
+
+test('a message you sent yourself keeps its row, whatever it looks like', async ($, on) => {
+  engine(on)
+  const posted = conversation(on)
+  posted('p1', 'draft the tickets')
+  await $.prompt.submit({ text: 'draft the tickets', origin: { kind: 'composer' }, wait: false })
+  await $.turn.start({ text: 'draft the tickets', turnId: 't1' })
+  await $.turn.complete(complete('t1', 30_000))
+  posted('p2', AGENT_MESSAGE)
+  await $.prompt.submit({ text: AGENT_MESSAGE, origin: { kind: 'composer' }, wait: false })
+  await $.turn.start({ text: AGENT_MESSAGE, turnId: 't2' })
+  await $.session.append(reply('a2', 'That is a pasted agent message.'))
+  await $.turn.complete(complete('t2', 5_000))
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ text: /agent-message/ })).toBeDefined()
+  expect(await ui.find({ text: /2 turns · 1 reply/ })).toBeDefined()
+  await ui.unmount()
+})
+
 test('a list an earlier version stored is read as empty, not misread', async ($, on) => {
   on('state.get', () => ({ value: { value: [{ text: 'old shape' }], version: 1 } }))
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
@@ -144,6 +222,17 @@ test('helpers', async () => {
   ])
   expect(rebuilt.map(turn => turn.replies.map(one => one.text))).toEqual([['checking', 'done'], ['ok']])
   expect(rebuilt.map(turn => turn.prompt?.text)).toEqual(['first ask', 'second ask'])
+
+  // After a resume, an agent's or a background task's message joins the turn before it.
+  const resumed = rebuild([
+    { role: 'user', text: 'first ask', uuid: 'u1' },
+    { role: 'assistant', text: 'started the agent', uuid: 'a1' },
+    { role: 'user', text: '<agent-message from="a1cdb">done</agent-message>', uuid: 'm1' },
+    { role: 'assistant', text: 'the agent is back', uuid: 'a2' },
+    { role: 'user', text: '\n<task-notification>\n<status>completed</status>\n</task-notification>', uuid: 'm2' },
+    { role: 'assistant', text: 'the task finished', uuid: 'a3' },
+  ])
+  expect(resumed.map(turn => turn.replies.map(one => one.text))).toEqual([['started the agent', 'the agent is back', 'the task finished']])
 
   expect(oneLine('# Title\n\n1. **bold** `code`\n> quoted')).toBe('Title bold code quoted')
   expect(oneLine('<command-name>/tools:review</command-name><command-args> the auth module </command-args>')).toBe('/review the auth module')

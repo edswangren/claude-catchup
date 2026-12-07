@@ -19,6 +19,12 @@ export type Turn = {
   // How long the turn took and how it ended, once it has.
   tookMs?: number
   ended?: 'answer' | 'aborted' | 'refusal' | 'error'
+  // Later turns folded into this one because a message that wasn't the
+  // person's started them (an agent's, a background task's): their ids, the
+  // one still running, and when the last of them ended. tookMs counts them.
+  runs?: string[]
+  running?: string
+  endedAt?: number
 }
 
 declare module 'claude-code' {
