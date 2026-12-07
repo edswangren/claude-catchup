@@ -1,0 +1,5 @@
+{
+  "name": "claude-catchup",
+  "owner": { "name": "edswangren" },
+  "plugins": [{ "name": "catchup", "source": "./" }]
+}
