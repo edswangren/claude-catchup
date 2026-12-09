@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
-import type { EngineInterface, PromptOrigin, Register } from 'claude-code'
+import type { EngineInterface, Register } from 'claude-code'
 
-import type { Reply, Turn } from '../types'
+import type { Turn } from '../types'
 
 const PANE = 'catchup'
 // The list keeps the newest this many turns; older ones fall off.
@@ -18,20 +18,17 @@ const save = ($: EngineInterface, change: (list: Turn[]) => Turn[]) =>
 
 // ---------- helpers (exported for tests) ----------
 
-export const blockText = (content: readonly { type: string; text?: string }[]) =>
-  content
-    .map(block => (block.type === 'text' ? (block.text ?? '') : ''))
-    .join('\n')
-    .trim()
-
 // A message as one plain line: markdown marks at line starts, emphasis and code
-// ticks dropped, whitespace collapsed. A slash command reads as typed.
+// ticks dropped, whitespace collapsed. A slash command or a ! command reads as
+// typed.
 export const oneLine = (text: string) => {
   const name = text.match(/<command-name>\s*\/?([^<]*?)\s*<\/command-name>/)?.[1]
   if (name !== undefined) {
     const args = text.match(/<command-args>([\s\S]*?)<\/command-args>/)?.[1] ?? ''
     return `/${name.split(':').pop()} ${args}`.replace(/\s+/g, ' ').trim()
   }
+  const shell = text.match(/^\s*<bash-input>([\s\S]*?)<\/bash-input>/)?.[1]
+  if (shell !== undefined) return `! ${shell}`.replace(/\s+/g, ' ').trim()
   return text
     .split('\n')
     .map(line => line.replace(/^\s*(#{1,6}\s+|[-*+]\s+|\d+\.\s+|>\s?)/, ''))
@@ -87,19 +84,24 @@ export const span = (ms: number) => {
 // from: typed, from Remote Control, an SDK host, a Slack ping, or a plugin
 // sending it as theirs. An agent's, a background task's, another session's or
 // a schedule's message is not.
-export const isPersons = (origin: PromptOrigin) =>
+export const isPersons = (origin: { readonly kind: string; readonly asUser?: true }) =>
   origin.kind === 'composer' ||
   origin.kind === 'bridge' ||
   origin.kind === 'sdk' ||
   origin.kind === 'slack-ping' ||
   (origin.kind === 'plugin' && origin.asUser === true)
 
-// The tags a message that isn't the person's arrives wrapped in. Only the
-// fallback: for a turn whose prompt.submit never reached the mod (another
-// plugin passed it on past this one), and for a list rebuilt after a resume,
-// where the rows don't say who sent them.
-const FRAMED = /^\s*<(agent-message|task-notification|teammate-message)\b/
-export const isFramed = (text: string) => FRAMED.test(text)
+// The row of a ! command the person typed. The engine stamps a ! command's rows
+// `unclassified` and raises no prompt.submit for it, so this tag is the only
+// mark it leaves; its output comes in a row of its own, never this one.
+export const isShellInput = (text: string) => /^\s*<bash-input>/.test(text)
+
+// After a resume the rows don't say who sent them. A row the person typed is
+// plain text, a ! command, or a slash command; the engine wraps everything
+// else that reaches the conversation as a user row in a tag of its own (an
+// agent's message, a task's notification, a command's output).
+export const isPersonsRow = (text: string) =>
+  !/^\s*</.test(text) || isShellInput(text) || /^\s*<command-(name|message)>/.test(text)
 
 // The end of a turn's header: `working…` while it runs, then its length, after
 // `✗` if it was interrupted or `!` if it ended on an error or refusal.
@@ -112,14 +114,13 @@ export const tail = (turn: Turn, isRunning: boolean) => {
 
 // After a resume the list is rebuilt from the conversation: Claude's text rows,
 // grouped into turns at each message the person typed (a user row with text
-// and no tool results, not wrapped as an agent's or a task's). Times aren't
-// known for these.
+// and no tool results that isPersonsRow). Times aren't known for these.
 type Row = { role: 'user' | 'assistant'; text: string; uuid?: string; toolResults?: readonly unknown[] }
 export const rebuild = (rows: readonly Row[]): Turn[] => {
   const out: Turn[] = []
   for (const row of rows) {
     if (row.role === 'user') {
-      if (row.text.trim() !== '' && (row.toolResults?.length ?? 0) === 0 && !isFramed(row.text)) {
+      if (row.text.trim() !== '' && (row.toolResults?.length ?? 0) === 0 && isPersonsRow(row.text)) {
         out.push({ id: `r-${row.uuid ?? out.length}`, prompt: { uuid: row.uuid, text: row.text }, replies: [] })
       }
       continue
@@ -133,23 +134,8 @@ export const rebuild = (rows: readonly Row[]): Turn[] => {
 
 // ---------- the list ----------
 
-const addReply = async ($: EngineInterface, reply: Reply) => {
-  await save($, list => {
-    if (list.some(turn => turn.replies.some(one => one.uuid === reply.uuid))) return list
-    const last = list.at(-1)
-    // Text before any turn.start was heard (the mod loaded mid-turn) opens a turn of its own.
-    if (last === undefined) return [{ id: `t-${reply.uuid}`, replies: [reply] }]
-    return list.with(-1, { ...last, replies: [...last.replies, reply] })
-  })
-  // Show the new text: the whole of a short one, the top of a long one. Refused
-  // while the pane is closed.
-  scrollTo($, reply.uuid)
-}
-
 // Reads the rows written since the turn's cursor and adds any text of Claude's
-// not listed yet. It doesn't rely on seeing each row as it's stored (an
-// organization's plugin may pass that event on past this one), so it catches up
-// whatever was missed, and moves the cursor on.
+// not listed yet, and moves the cursor on.
 const catchUp = async ($: EngineInterface) => {
   const turn = (await read($, turns)).at(-1)
   if (turn?.cursor === undefined) return
@@ -174,9 +160,12 @@ const scrollTo = ($: EngineInterface, uuid: string) =>
   $.clock.after(100, () => void $.ui.scroll({ in: PANE, to: { key: `r-${uuid}` }, block: 'nearest' }).catch(() => undefined))
 
 export const register: Register = on => {
-  // Whether each recent submission was the person's, by its text, as
-  // prompt.submit heard it: turn.start doesn't say who sent its message.
-  const heard = new Map<string, boolean>()
+  // Whether the newest message sent to an idle session was the person's, as
+  // the engine stamped it; the next turn.start takes it. turn.start doesn't say
+  // who sent its message, but every message that starts a turn raises
+  // prompt.submit just before it (a ! command alone raises none), so each
+  // submission overwrites what an earlier one left that started no turn.
+  let sender: { isPersons: boolean } | undefined
 
   on('session.start', async ($, e, next) => {
     await $.command.register({
@@ -189,6 +178,11 @@ export const register: Register = on => {
       const rows = await $.session.messages({ last: 1000 })
       if (!('deny' in rows)) {
         const rebuilt = rebuild(rows)
+        // The newest turn reads on from the newest row, so a turn under way
+        // when the mod loaded still gets the rest of its text.
+        const last = rebuilt.at(-1)
+        const cursor = rows.at(-1)?.uuid
+        if (last !== undefined && cursor !== undefined) rebuilt[rebuilt.length - 1] = { ...last, cursor }
         if (rebuilt.length > 0) await save($, () => rebuilt)
       }
     }
@@ -216,62 +210,66 @@ export const register: Register = on => {
     return { text: 'Opened the catch-up pane.' }
   })
 
-  // Notes who sent each message, for turn.start. Changes nothing.
+  // Notes who sent a message to the idle session, for turn.start. A message
+  // delivered into a running turn (turnId) starts none. Changes nothing.
   on('prompt.submit', ($, e, next) => {
-    heard.delete(e.text.trim())
-    heard.set(e.text.trim(), isPersons(e.origin))
-    for (const key of heard.keys()) if (heard.size > 20) heard.delete(key)
+    if (e.turnId === undefined) sender = { isPersons: isPersons(e.origin) }
     return next(e)
   }).catch(($, e, next) => next(e))
 
   on('turn.start', async ($, e, next) => {
     if (e.agentId === undefined) {
+      const said = sender
+      sender = undefined
       const at = await $.clock.now()
-      // The newest row there is now is the message that started the turn: listed
-      // as the turn's row, and where the catch-up reads on from. A failed read
-      // costs only that, never the turn itself.
-      const newest = await $.session.messages({ last: 1 }).catch(() => ({ deny: 'unread' }) as const)
-      const row = 'deny' in newest ? undefined : newest.at(-1)
-      const cursor = row?.uuid
-      const isTyped = row?.role === 'user' && row.text.trim() !== '' && (row.toolResults?.length ?? 0) === 0
-      const prompt = isTyped ? { uuid: row.uuid, text: row.text } : e.text.trim() !== '' ? { text: e.text } : undefined
-      // Who sent it: the engine's word where prompt.submit heard it, else its tag.
-      const said = heard.get(e.text.trim()) ?? (prompt === undefined ? undefined : heard.get(prompt.text.trim()))
-      const isTheirs = prompt === undefined || (said ?? !isFramed(prompt.text))
+      // The rows the turn starts with: the user rows after Claude's last one.
+      // The newest row is where the catch-up reads on from. A failed read costs
+      // only that, never the turn itself.
+      const read = await $.session.messages({ last: 12 }).catch(() => ({ deny: 'unread' }) as const)
+      const rows = 'deny' in read ? [] : read
+      const cursor = rows.at(-1)?.uuid
+      const opening = rows
+        .slice(rows.findLastIndex(row => row.role === 'assistant') + 1)
+        .filter(row => row.role === 'user' && row.text.trim() !== '' && (row.toolResults?.length ?? 0) === 0)
+      // Only the person's own message names a turn: a ! command they typed, or
+      // a message the engine says is theirs. Anything else names none.
+      const shell = opening.find(row => isShellInput(row.text))
+      const typed = opening.at(-1)
+      const prompt =
+        shell !== undefined ? { uuid: shell.uuid, text: shell.text }
+        : said?.isPersons !== true ? undefined
+        : typed !== undefined ? { uuid: typed.uuid, text: typed.text }
+        : e.text.trim() !== '' ? { text: e.text }
+        : undefined
       await save($, list => {
         if (list.some(turn => turn.id === e.turnId || turn.runs?.includes(e.turnId))) return list
         const last = list.at(-1)
-        // A message that isn't the person's opens no row of its own: what Claude
-        // says to it goes on under the person's last message.
-        if (!isTheirs && last !== undefined) {
+        // A turn no message of the person's started opens no row of its own:
+        // what Claude says in it goes on under the person's last message.
+        if (prompt === undefined && last !== undefined) {
           return list.with(-1, { ...last, cursor: cursor ?? last.cursor, runs: [...(last.runs ?? []), e.turnId], running: e.turnId })
         }
-        return [...list, { id: e.turnId, at, cursor, prompt: isTheirs ? prompt : undefined, replies: [] }]
+        return [...list, { id: e.turnId, at, cursor, prompt, replies: [] }]
       })
     }
     return next(e)
   }).catch(($, e, next) => next(e))
 
-  // Each text block Claude writes on the main conversation, once stored, with
-  // the row id the transcript draws it under. Changes nothing.
-  on('session.append', async ($, e, next) => {
-    const stored = await next(e)
-    if (e.agentId !== undefined || e.door !== 'response' || stored.deny !== undefined) return stored
-    if (stored.message.type !== 'assistant') return stored
-    const text = blockText(stored.message.content)
-    if (text !== '') await addReply($, { uuid: stored.uuid, text })
-    return stored
-  }).catch(($, e, next) => next(e))
-
-  // Text Claude wrote before a tool call shows as the call starts, so it's in the
-  // pane before that tool's output scrolls it away. One read of the new rows; a
-  // failure never holds up the call.
+  // Claude's text is read from the conversation, not heard as each row is
+  // stored: an organization's plugin (sec-default) passes session.append on past
+  // a person's mods, so a hook there would be skipped. Text Claude wrote before
+  // a tool call shows as the call starts, so it's in the pane before that tool's
+  // output scrolls it away; the rest shows at turn.complete. One read of the
+  // new rows; a failure never holds up the call.
   on('tool.call', async ($, e, next) => {
     if (e.agentId === undefined) await catchUp($).catch(() => undefined)
     return next(e)
   }).catch(($, e, next) => next(e))
 
   on('turn.complete', async ($, e, next) => {
+    // A message delivered into the turn that is ending started no turn. Cleared
+    // before the engine goes on, as it may then start a queued one.
+    if (e.agentId === undefined) sender = undefined
     const done = await next(e)
     if (e.agentId === undefined) {
       await catchUp($).catch(() => undefined)
